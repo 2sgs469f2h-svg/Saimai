@@ -1,0 +1,923 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PathfindingService = game:GetService("PathfindingService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+
+getgenv().SAIMAI_FULL_UI = getgenv().SAIMAI_FULL_UI or {
+    Route = false,
+    AutoRespawn = true,
+    AutoEat = true,
+    EatThreshold = 35,
+    AutoFishing = true,
+}
+local Settings = getgenv().SAIMAI_FULL_UI
+Settings.Route = true
+Settings.AutoFishing = true
+Settings.AutoRespawn = true
+Settings.AutoEat = true
+Settings.EatThreshold = 35
+for _, model in ipairs(workspace:GetDescendants()) do
+    if model:IsA("Model") and model:GetAttribute("SaimaiPlayerVehicle") == true then
+        for _, descendant in ipairs(model:GetDescendants()) do
+            if descendant:IsA("VehicleSeat") then
+                descendant.ThrottleFloat = 0
+                descendant.SteerFloat = 0
+            end
+        end
+    end
+end
+
+pcall(function()
+    local rp = ReplicatedStorage:FindFirstChild("RPSet2", true)
+    local request = rp and rp:FindFirstChild("Request")
+    if request and request:IsA("RemoteFunction") then
+        request:InvokeServer("fishStop")
+    end
+end)
+
+local ThreadToken = HttpService:GenerateGUID(false)
+Settings.ThreadToken = ThreadToken
+
+local status = {
+    State = "Idle",
+    Hunger = 100,
+    Health = 100,
+    Food = 0,
+    Vehicle = "None",
+    Target = "None",
+    Rod = 0,
+    Bait = 0,
+    Fish = 0,
+    Dead = false,
+}
+
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+local Window = WindUI:CreateWindow({
+    Title = "Saimai Route Control",
+    Author = "MCP",
+    Size = UDim2.fromOffset(520, 420),
+    Theme = "Dark",
+    HideSearchBar = false,
+})
+
+local MainTab = Window:Tab({Title = "Auto Farm", Icon = "route"})
+local SurvivalTab = Window:Tab({Title = "Survival", Icon = "heart-pulse"})
+local StatusTab = Window:Tab({Title = "Status", Icon = "activity"})
+
+local RouteLabel = StatusTab:Paragraph({Title = "State", Desc = "Idle"})
+local HungerLabel = StatusTab:Paragraph({Title = "Hunger", Desc = "100 / 100"})
+local HealthLabel = StatusTab:Paragraph({Title = "Health", Desc = "100"})
+local VehicleLabel = StatusTab:Paragraph({Title = "Vehicle", Desc = "None"})
+local TargetLabel = StatusTab:Paragraph({Title = "Fishing target", Desc = "None"})
+local RodLabel = StatusTab:Paragraph({Title = "Fishing rod", Desc = "0"})
+local BaitLabel = StatusTab:Paragraph({Title = "Bait", Desc = "0"})
+local FishLabel = StatusTab:Paragraph({Title = "Fish inventory", Desc = "0"})
+local GearLabel = StatusTab:Paragraph({Title = "Farm gear", Desc = "Checking rod and bait"})
+
+local function refreshStatus()
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    status.Hunger = tonumber(player:GetAttribute("SaimaiHunger")) or status.Hunger
+    status.Health = humanoid and humanoid.Health or 0
+    status.Food = tonumber(player:GetAttribute("SaimaiBagItem_Food")) or 0
+    status.Rod = tonumber(player:GetAttribute("SaimaiBagItem_RodLv1")) or 0
+    status.Bait = tonumber(player:GetAttribute("SaimaiBagItem_Balt")) or 0
+    status.Fish = 0
+    for _, name in ipairs({"Fish", "Salmon", "Mackerel", "Tuna", "Squid", "Crab", "Shark", "Treasure"}) do
+        status.Fish += tonumber(player:GetAttribute("SaimaiBagItem_" .. name)) or 0
+    end
+    status.Dead = player:GetAttribute("SaimaiDead") == true or status.Health <= 0
+
+    RouteLabel:SetDesc(status.State)
+    HungerLabel:SetDesc(string.format("%.1f / 100", status.Hunger))
+    HealthLabel:SetDesc(tostring(math.floor(status.Health)))
+    VehicleLabel:SetDesc(status.Vehicle)
+    TargetLabel:SetDesc(status.Target)
+    RodLabel:SetDesc(status.Rod > 0 and "RodLv1 owned" or "Missing")
+    BaitLabel:SetDesc(tostring(status.Bait))
+    FishLabel:SetDesc(tostring(status.Fish))
+    GearLabel:SetDesc(status.Rod > 0 and status.Bait > 0
+        and "Ready: rod + bait"
+        or "Not ready: missing rod/bait")
+
+    getgenv().SAIMAI_FULL_UI.Status = {
+        State = status.State,
+        Target = status.Target,
+        Vehicle = status.Vehicle,
+        Rod = status.Rod,
+        Bait = status.Bait,
+        Fish = status.Fish,
+    }
+end
+
+MainTab:Toggle({
+    Title = "Auto Fishing Farm",
+    Desc = "Buy rod/bait, route by vehicle, fish, sell, and repeat",
+    Default = Settings.AutoFishing,
+    Callback = function(value)
+        Settings.AutoFishing = value
+        Settings.Route = value
+        if value then
+            status.State = "Checking rod and bait"
+        else
+            local rp = ReplicatedStorage:FindFirstChild("RPSet2", true)
+            local request = rp and rp:FindFirstChild("Request")
+            if request and request:IsA("RemoteFunction") then
+                pcall(function() request:InvokeServer("fishStop") end)
+            end
+            status.State = "Idle"
+        end
+        refreshStatus()
+    end,
+})
+
+SurvivalTab:Toggle({
+    Title = "Auto Respawn",
+    Desc = "Use the in-game revive action when dead",
+    Default = Settings.AutoRespawn,
+    Callback = function(value)
+        Settings.AutoRespawn = value
+    end,
+})
+
+SurvivalTab:Toggle({
+    Title = "Auto Eat",
+    Desc = "Consume Food when hunger is below threshold",
+    Default = Settings.AutoEat,
+    Callback = function(value)
+        Settings.AutoEat = value
+    end,
+})
+
+SurvivalTab:Slider({
+    Title = "Eat Hunger Threshold",
+    Min = 5,
+    Max = 90,
+    Default = Settings.EatThreshold,
+    Callback = function(value)
+        Settings.EatThreshold = value
+    end,
+})
+
+local function refreshCharacter()
+    local character = player.Character or player.CharacterAdded:Wait()
+    local humanoid = character:WaitForChild("Humanoid")
+    local root = character:WaitForChild("HumanoidRootPart")
+    return character, humanoid, root
+end
+
+local function nearestBobber()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local nearest, nearestDistance = nil, math.huge
+    for _, instance in ipairs(workspace:GetChildren()) do
+        if instance.Name == "SaimaiFishingBobber" and instance:IsA("BasePart") then
+            local distance = (instance.Position - root.Position).Magnitude
+            if distance < nearestDistance then
+                nearest, nearestDistance = instance, distance
+            end
+        end
+    end
+
+    if not nearest then
+        local fallback = Vector3.new(7269.3134765625, 622.19689941406, -56.431915283203)
+        return {Name = "KnownFishingWaypoint", Position = fallback}, (fallback - root.Position).Magnitude
+    end
+
+    return nearest, nearestDistance
+end
+
+local function findOwnedVehicle()
+    for _, model in ipairs(workspace:GetDescendants()) do
+        if model:IsA("Model") and model:GetAttribute("SaimaiPlayerVehicle") == true then
+            local owner = tostring(model:GetAttribute("SaimaiVehicleOwnerId") or "")
+            local nameOwner = string.lower(player.Name .. "sVehicle")
+            if owner == tostring(player.UserId)
+                or string.lower(model.Name) == nameOwner
+            then
+                local primary = model.PrimaryPart
+                    or model:FindFirstChild("Chassis")
+                    or model:FindFirstChildWhichIsA("BasePart", true)
+                if primary then
+                    return model, primary
+                end
+            end
+        end
+    end
+end
+
+local function nearestVehiclePrompt()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local nearest, nearestDistance = nil, math.huge
+    for _, prompt in ipairs(workspace:GetDescendants()) do
+        if prompt:IsA("ProximityPrompt")
+            and (prompt.Name == "VehicleSpawnerPrompt" or prompt.Name == "VehicleImpoundPrompt")
+            and prompt.Enabled
+        then
+            local anchor = prompt.Parent
+            local part = anchor and anchor:IsA("BasePart") and anchor
+                or anchor and anchor:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                local distance = (part.Position - root.Position).Magnitude
+                if distance < nearestDistance then
+                    nearest, nearestDistance = prompt, distance
+                end
+            end
+        end
+    end
+    return nearest
+end
+
+local lastSpawnAction = 0
+local lastSpawnCheck = 0
+local lastRetrieveAction = 0
+
+local function openSpawner()
+    local prompt = nearestVehiclePrompt()
+    if not prompt then
+        status.State = "Waiting for vehicle spawner"
+        refreshStatus()
+        return false
+    end
+
+    local anchor = prompt.Parent
+    local part = anchor and anchor:IsA("BasePart") and anchor
+        or anchor and anchor:FindFirstChildWhichIsA("BasePart", true)
+
+    if part then
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        local distance = root and (part.Position - root.Position).Magnitude or math.huge
+        status.Target = string.format("Spawner: %.0f, %.0f, %.0f", part.Position.X, part.Position.Y, part.Position.Z)
+
+        if distance > 8 then
+            status.State = string.format("Routing to vehicle spawner (%.0f studs)", distance)
+            refreshStatus()
+            moveCharacterTo(part.Position)
+            return false
+        end
+
+        status.State = "At vehicle spawner; opening garage"
+        refreshStatus()
+    end
+
+    local stashedCar = player:GetAttribute("SaimaiStashedCar")
+    if stashedCar ~= nil then
+        local stashRemote = ReplicatedStorage:FindFirstChild("FarmCarStash")
+        if stashRemote and stashRemote:IsA("RemoteFunction") and os.clock() - lastRetrieveAction > 5 then
+            lastRetrieveAction = os.clock()
+            status.State = "Retrieving stashevehicle"
+            refreshStatus()
+            task.spawn(function()
+                local ok, result = pcall(function()
+                    return stashRemote:InvokeServer("retrieve")
+                end)
+                if ok and type(result) == "table" then
+                    status.State = result.ok and "Stashed vehicle retrieved"
+                        or tostring(result.msg or "Retrieve vehicle failed")
+                end
+                refreshStatus()
+            end)
+            return true
+        end
+    end
+
+    status.State = "No stashed vehicle; opening spawn menu and retrying"
+    refreshStatus()
+
+    local garage = ReplicatedStorage:FindFirstChild("VehicleGarageAction")
+    if garage and garage:IsA("RemoteEvent") and os.clock() - lastSpawnAction > 2 then
+        lastSpawnAction = os.clock()
+        garage:FireServer("open_pad", prompt)
+        status.State = "Opening/spawning vehicle"
+        refreshStatus()
+
+        task.delay(0.8, function()
+            local gui = player:FindFirstChild("PlayerGui")
+            local stashGui = gui and gui:FindFirstChild("SaimaiCarStashGui")
+            local panel = stashGui and stashGui:FindFirstChild("Panel", true)
+            local spawnButton = panel and panel:FindFirstChild("SpawnBtn", true)
+
+            if spawnButton and typeof(getconnections) == "function" then
+                status.State = "Activating stash spawn button"
+                refreshStatus()
+                for _, connection in ipairs(getconnections(spawnButton.Activated)) do
+                    if connection.Function then
+                        pcall(function()
+                            connection.Function()
+                        end)
+                    end
+                end
+            end
+        end)
+
+        return true
+    end
+
+    return false
+end
+
+local function moveCharacterTo(targetPosition)
+    local character, humanoid, root = refreshCharacter()
+    if humanoid.Sit or humanoid.Health <= 0 then return false end
+
+    if (targetPosition - root.Position).Magnitude < 5 then return true end
+
+    local path = PathfindingService:CreatePath({
+        AgentRadius = 3,
+        AgentHeight = 6,
+        AgentCanJump = true,
+        WaypointSpacing = 4,
+    })
+
+    local success = pcall(function()
+        path:ComputeAsync(root.Position, targetPosition)
+    end)
+
+    if not success or path.Status ~= Enum.PathStatus.Success then
+        humanoid:MoveTo(targetPosition)
+        local reached = humanoid.MoveToFinished:Wait(8)
+        return reached
+    end
+
+    local previousPosition = root.Position
+    local lastMovedAt = os.clock()
+
+    for _, waypoint in ipairs(path:GetWaypoints()) do
+        if not Settings.Route then return false end
+        if waypoint.Action == Enum.PathWaypointAction.Jump then
+            humanoid.Jump = true
+        end
+
+        humanoid:MoveTo(waypoint.Position)
+        local deadline = os.clock() + 7
+
+        while os.clock() < deadline do
+            if (waypoint.Position - root.Position).Magnitude < 5 then break end
+            if (root.Position - previousPosition).Magnitude > 2 then
+                previousPosition = root.Position
+                lastMovedAt = os.clock()
+            elseif os.clock() - lastMovedAt > 2.5 then
+                status.State = "Vehicle/character stuck, rerouting"
+                refreshStatus()
+                return false
+            end
+            task.wait(0.1)
+        end
+    end
+
+    return (targetPosition - root.Position).Magnitude < 12
+end
+
+local function normalVehicleDrive(model, primary, targetPosition)
+    if not model or not primary then return false end
+
+    local seat
+    for _, descendant in ipairs(model:GetDescendants()) do
+        if descendant:IsA("VehicleSeat") then
+            seat = descendant
+            break
+        end
+    end
+    if not seat then return false end
+
+    local toTarget = targetPosition - primary.Position
+    local distance = toTarget.Magnitude
+    if distance < 18 then
+        seat.ThrottleFloat = 0
+        seat.SteerFloat = 0
+        return true
+    end
+
+    local lookFlat = primary.CFrame.LookVector
+    lookFlat = Vector3.new(lookFlat.X, 0, lookFlat.Z)
+    if lookFlat.Magnitude < 0.1 then
+        lookFlat = Vector3.new(0, 0, -1)
+    end
+    lookFlat = lookFlat.Unit
+
+    local targetFlat = Vector3.new(toTarget.X, 0, toTarget.Z)
+    if targetFlat.Magnitude < 0.1 then
+        targetFlat = Vector3.new(0, 0, -1)
+    end
+    targetFlat = targetFlat.Unit
+
+    local cross = lookFlat.X * targetFlat.Z - lookFlat.Z * targetFlat.X
+    local dot = math.clamp(lookFlat:Dot(targetFlat), -1, 1)
+    local angle = math.atan2(cross, dot)
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {model, player.Character}
+
+    local frontRight = workspace:Raycast(primary.Position, (lookFlat * 14) + (primary.CFrame.RightVector * 5), params)
+    local frontLeft = workspace:Raycast(primary.Position, (lookFlat * 14) - (primary.CFrame.RightVector * 5), params)
+    local front = workspace:Raycast(primary.Position, lookFlat * 14, params)
+
+    if frontRight and not frontLeft then
+        seat.SteerFloat = -1
+    elseif frontLeft and not frontRight then
+        seat.SteerFloat = 1
+    elseif front then
+        seat.ThrottleFloat = 0.15
+        seat.SteerFloat = math.clamp(-angle * 2.5, -1, 1)
+    else
+        seat.ThrottleFloat = math.clamp(distance / 220, 0.45, 0.78)
+        seat.SteerFloat = math.clamp(angle * 2.2, -1, 1)
+    end
+
+    local velocity = primary.AssemblyLinearVelocity.Magnitude
+    if velocity < 1 then
+        seat.ThrottleFloat = 0.45
+        seat.SteerFloat = math.clamp(seat.SteerFloat + 0.35, -1, 1)
+    end
+
+    status.State = "Driving vehicle normally"
+    refreshStatus()
+    return false
+end
+
+local function mountAndDriveVehicle(model, primary, targetPosition)
+    local seat
+    for _, descendant in ipairs(model:GetDescendants()) do
+        if descendant:IsA("VehicleSeat") then
+            seat = descendant
+            break
+        end
+    end
+    if not seat then return false end
+
+    local character, humanoid = refreshCharacter()
+    if humanoid and not humanoid.Sit then
+        pcall(function()
+            seat:Sit(humanoid)
+        end)
+        task.wait(0.5)
+    end
+    if humanoid and not humanoid.Sit then
+        status.State = "Waiting to mount vehicle"
+        refreshStatus()
+        return false
+    end
+
+    for _, descendant in ipairs(model:GetDescendants()) do
+        if descendant:IsA("BasePart") then
+            descendant.CanCollide = false
+        end
+    end
+
+    status.Vehicle = model.Name
+    getgenv().SAIMAI_FULL_UI.Status = getgenv().SAIMAI_FULL_UI.Status or {}
+    getgenv().SAIMAI_FULL_UI.Status.Vehicle = model.Name
+    status.Target = string.format("%.0f, %.0f, %.0f", targetPosition.X, targetPosition.Y, targetPosition.Z)
+
+    local origin = Vector3.new(primary.Position.X, primary.Position.Y, primary.Position.Z)
+    local target = Vector3.new(targetPosition.X, primary.Position.Y, targetPosition.Z)
+    local toTarget = target - origin
+
+    if toTarget.Magnitude < 18 then
+        seat.ThrottleFloat = 0
+        seat.SteerFloat = 0
+        status.State = "At fishing point; dismounting"
+        pcall(function()
+            seat.ThrottleFloat = 0
+            seat.SteerFloat = 0
+            humanoid.Sit = false
+            humanoid.Jump = true
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end)
+        refreshStatus()
+        return true
+    end
+
+    status.State = "Driving vehicle with obstacle steering"
+    if normalVehicleDrive(model, primary, targetPosition) then
+        seat.ThrottleFloat = 0
+        seat.SteerFloat = 0
+        status.State = "At target; dismounting"
+        pcall(function()
+            humanoid.Sit = false
+            humanoid.Jump = true
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end)
+        refreshStatus()
+        return true
+    end
+
+    status.State = "Vehicle steering recovery"
+
+    local look = primary.CFrame.LookVector
+    local lookFlat = Vector3.new(look.X, 0, look.Z)
+    if lookFlat.Magnitude < 0.1 then lookFlat = Vector3.new(0, 0, -1) end
+    lookFlat = lookFlat.Unit
+
+    local targetFlat = toTarget.Unit
+    local cross = lookFlat.X * targetFlat.Z - lookFlat.Z * targetFlat.X
+    local dot = math.clamp(lookFlat:Dot(targetFlat), -1, 1)
+    local angle = math.atan2(cross, dot)
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {model, character}
+
+    local frontHit = workspace:Raycast(primary.Position, lookFlat * 14, params)
+    if frontHit then
+        local right = primary.CFrame.RightVector
+        local rightFlat = Vector3.new(right.X, 0, right.Z).Unit
+        seat.SteerFloat = rightFlat:Dot(targetFlat) >= 0 and 1 or -1
+        seat.ThrottleFloat = 0.25
+        status.State = "Avoiding obstacle"
+    else
+        seat.ThrottleFloat = math.clamp(toTarget.Magnitude / 220, 0.35, 0.8)
+        seat.SteerFloat = math.clamp(angle * 2.2, -1, 1)
+    end
+
+    refreshStatus()
+    return false
+end
+
+local function tryRevive()
+    local deathRemote = ReplicatedStorage:FindFirstChild("SaimaiDeathRemote")
+    if deathRemote and deathRemote:IsA("RemoteEvent") then
+        local deadline = player:GetAttribute("SaimaiDeathDeadline")
+        if type(deadline) == "number" then
+            local remaining = deadline - workspace:GetServerTimeNow()
+            if remaining > 0 then
+                deathRemote:FireServer("revive", deadline)
+                status.State = "Auto respawning"
+            else
+                deathRemote:FireServer("hospital", deadline)
+                status.State = "Sending to hospital"
+            end
+        else
+            deathRemote:FireServer("revive", {})
+        end
+        refreshStatus()
+    end
+end
+
+local function tryEat()
+    if status.Food <= 0 then return end
+
+    local combat = ReplicatedStorage:FindFirstChild("CombatRemote")
+    if combat and combat:IsA("RemoteEvent") then
+        combat:FireServer("heal", {})
+        status.State = "Auto eating"
+        refreshStatus()
+    end
+end
+
+local fishingRequest
+local fishingLastAction = 0
+
+local function getFishingRequest()
+    if fishingRequest and fishingRequest.Parent then return fishingRequest end
+    local rp = ReplicatedStorage:FindFirstChild("RPSet2", true)
+    fishingRequest = rp and rp:FindFirstChild("Request")
+    if fishingRequest and fishingRequest:IsA("RemoteFunction") then
+        return fishingRequest
+    end
+    return nil
+end
+
+local function getFishingState()
+    local request = getFishingRequest()
+    if not request then return nil end
+    local success, state = pcall(function()
+        return request:InvokeServer("fishState")
+    end)
+    if success and type(state) == "table" then return state end
+    return nil
+end
+
+local function ensureFishingGear()
+    refreshStatus()
+
+    local fishingState = getFishingState()
+    if fishingState then
+        status.Rod = math.max(status.Rod, tonumber(fishingState.rodLevel) or 0)
+        status.Bait = tonumber(fishingState.bait) or status.Bait
+    end
+
+    if status.Rod > 0 and status.Bait > 0 then
+        status.State = "Farm gear ready"
+        refreshStatus()
+        return true
+    end
+
+    local bobber = nearestBobber()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not bobber or not root or (bobber.Position - root.Position).Magnitude > 30 then
+        status.State = "Routing vehicle to fishing service point"
+        status.Target = string.format("%.0f, %.0f, %.0f", bobber.Position.X, bobber.Position.Y, bobber.Position.Z)
+        refreshStatus()
+        return false
+    end
+
+    if status.Rod <= 0 then
+        status.State = "Checking fishing service point before buying rod"
+        refreshStatus()
+        local request = getFishingRequest()
+        if request then
+            pcall(function() request:InvokeServer("fishBuy", "RodLv1", 1) end)
+            task.wait(1)
+            refreshStatus()
+        end
+    end
+
+    if status.Bait <= 0 then
+        status.State = "Checking fishing service point before buying bait"
+        refreshStatus()
+        local request = getFishingRequest()
+        if request then
+            pcall(function() request:InvokeServer("fishBuy", "Balt", 10) end)
+            task.wait(1)
+            refreshStatus()
+        end
+    end
+
+    return status.Rod > 0 and status.Bait > 0
+end
+
+local function findFishDropTarget()
+    local market = workspace:FindFirstChild("SaimaiGardenMarket")
+    if market then
+        local economy = market:FindFirstChild("EconomyNPC", true)
+        if economy then
+            local root = economy:FindFirstChild("HumanoidRootPart", true)
+                or economy:FindFirstChildWhichIsA("BasePart", true)
+            if root then return root end
+        end
+
+        local promptAt = market:FindFirstChild("PromptAt", true)
+        if promptAt then
+            if promptAt:IsA("Attachment") or promptAt:IsA("BasePart") then
+                return promptAt
+            end
+        end
+
+        if market:IsA("Model") then
+            return market
+        end
+    end
+    return nil
+end
+
+local function getTargetPosition(target)
+    if target:IsA("Attachment") then
+        return target.WorldPosition
+    end
+    if target:IsA("BasePart") then
+        return target.Position
+    end
+    if target:IsA("Model") then
+        local success, cframe, size = pcall(target.GetBoundingBox, target)
+        if success and cframe.Position.Magnitude > 100 then
+            return cframe.Position
+        end
+        local successPivot, pivot = pcall(target.GetPivot, target)
+        if successPivot and pivot.Position.Magnitude > 100 then
+            return pivot.Position
+        end
+    end
+    return nil
+end
+
+local function sellFish()
+    if status.Fish <= 0 then return false end
+
+    local target = findFishDropTarget()
+    if target then
+        local targetPosition = getTargetPosition(target)
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if targetPosition and root and (targetPosition - root.Position).Magnitude > 18 then
+            status.State = "Routing to fish dropbox"
+            status.Target = string.format("%.0f, %.0f, %.0f", targetPosition.X, targetPosition.Y, targetPosition.Z)
+            refreshStatus()
+            return false
+        end
+    else
+        status.State = "Searching for fish dropbox"
+        refreshStatus()
+        return false
+    end
+
+    status.State = "Selling caught fish"
+    refreshStatus()
+    local seller = ReplicatedStorage:FindFirstChild("SaimaiFarmSell")
+    if seller and seller:IsA("RemoteFunction") then
+        local success = pcall(function()
+            return seller:InvokeServer("sellAll", "fish")
+        end)
+        task.wait(1)
+        refreshStatus()
+        return success
+    end
+    return false
+end
+
+local function tryFishCast()
+    refreshStatus()
+    if status.Rod <= 0 or status.Bait <= 0 then
+        return false
+    end
+
+    local bobber = nearestBobber()
+    if bobber then
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if root and (bobber.Position - root.Position).Magnitude > 30 then
+            status.State = "Routing vehicle to fishing spot"
+            refreshStatus()
+            return false
+        end
+        status.State = "Fishing at spot"
+        status.Target = string.format("%.0f, %.0f, %.0f", bobber.Position.X, bobber.Position.Y, bobber.Position.Z)
+        refreshStatus()
+
+        local request = getFishingRequest()
+        if request then
+            local success, result = pcall(function()
+                return request:InvokeServer("fishCast")
+            end)
+            if success and type(result) == "table" and result.ok ~= false then
+                fishingLastAction = os.clock()
+                return true
+            end
+        end
+    end
+
+    status.State = "Waiting for fishing spot"
+    status.Target = "None"
+    refreshStatus()
+    return false
+end
+
+local lastEatCheck = 0
+local lastReviveCheck = 0
+
+local survivalThread = task.spawn(function()
+    while Settings.ThreadToken == ThreadToken do
+        refreshStatus()
+
+        if Settings.AutoRespawn and status.Dead and os.clock() - lastReviveCheck > 3 then
+            lastReviveCheck = os.clock()
+            tryRevive()
+        end
+
+        if Settings.AutoEat
+            and not status.Dead
+            and status.Hunger < 35
+            and status.Food > 0
+            and os.clock() - lastEatCheck > 5
+        then
+            lastEatCheck = os.clock()
+            tryEat()
+        end
+
+        task.wait(0.5)
+    end
+end)
+
+local fishingThread = task.spawn(function()
+    while Settings.ThreadToken == ThreadToken do
+        if Settings.AutoFishing and not status.Dead then
+            refreshStatus()
+
+            local ownedVehicle = findOwnedVehicle()
+            if not ownedVehicle then
+                status.State = "No owned vehicle; recovering at spawner"
+                refreshStatus()
+                task.wait(1)
+                continue
+            end
+
+            if status.Fish >= 40 then
+                sellFish()
+            elseif not ensureFishingGear() then
+                status.State = "Waiting for fishing rod/bait"
+                refreshStatus()
+            else
+                local fishingState = getFishingState()
+                if fishingState then
+                    local bait = tonumber(fishingState.bait) or status.Bait
+                    if bait <= 0 then
+                        status.State = "Bait empty; buying bait"
+                        refreshStatus()
+                        ensureFishingGear()
+                    elseif fishingState.phase == "none" or fishingState.phase == "idle"
+                        or os.clock() - fishingLastAction > 20
+                    then
+                        tryFishCast()
+                    else
+                        status.State = "Waiting for fishing reel result"
+                        refreshStatus()
+                    end
+                else
+                    status.State = "Waiting for fishing state"
+                    refreshStatus()
+                end
+            end
+        end
+        task.wait(1)
+    end
+end)
+
+local lastVehicleRecovery = 0
+
+local function dismountAtFishingTarget(vehicle, primary)
+    local bobber = nearestBobber()
+    if not bobber or not primary then return false end
+    if (primary.Position - bobber.Position).Magnitude > 30 then return false end
+
+    local character, humanoid = refreshCharacter()
+    if humanoid then
+        pcall(function()
+            for _, descendant in ipairs(vehicle:GetDescendants()) do
+                if descendant:IsA("VehicleSeat") then
+                    descendant.ThrottleFloat = 0
+                    descendant.SteerFloat = 0
+                end
+            end
+            humanoid.Sit = false
+            humanoid.Jump = true
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end)
+        return true
+    end
+    return false
+end
+
+local routeThread = task.spawn(function()
+    while Settings.ThreadToken == ThreadToken do
+        if Settings.Route and not status.Dead then
+            local targetPosition
+            local routeState = "Driving to fishing point"
+
+            if status.Fish >= 40 then
+                local dropTarget = findFishDropTarget()
+                targetPosition = dropTarget and getTargetPosition(dropTarget) or nil
+                routeState = "Driving to fish dropbox"
+            end
+
+            if not targetPosition then
+                local bobber = nearestBobber()
+                targetPosition = bobber and bobber.Position or nil
+                routeState = "Waiting for fishing bobber"
+            end
+
+            if targetPosition then
+                local vehicle, primary = findOwnedVehicle()
+                if vehicle and primary then
+                    dismountAtFishingTarget(vehicle, primary)
+                    if mountAndDriveVehicle(vehicle, primary, targetPosition) then
+                        local character, humanoid = refreshCharacter()
+                        pcall(function()
+                            for _, descendant in ipairs(vehicle:GetDescendants()) do
+                                if descendant:IsA("VehicleSeat") then
+                                    descendant.ThrottleFloat = 0
+                                    descendant.SteerFloat = 0
+                                end
+                            end
+                            humanoid.Sit = false
+                            humanoid.Jump = true
+                            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+                        end)
+                        if status.Fish >= 40 then
+                            sellFish()
+                        end
+                    end
+                else
+                    status.State = "Vehicle missing; recovering vehicle"
+                    refreshStatus()
+
+                    if os.clock() - lastVehicleRecovery > 4 then
+                        lastVehicleRecovery = os.clock()
+                        openSpawner()
+                    end
+                    task.wait(3)
+                end
+            else
+                status.State = routeState
+                status.Target = "None"
+                refreshStatus()
+            end
+        else
+            refreshStatus()
+        end
+        task.wait(0.25)
+    end
+end)
+
+warn("Saimai Full UI loaded.")
+
+return {
+    Window = Window,
+    SurvivalThread = survivalThread,
+    RouteThread = routeThread,
+    FishingThread = fishingThread,
+}
